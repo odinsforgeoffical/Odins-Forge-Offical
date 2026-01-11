@@ -1,0 +1,1790 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  LineChart,
+  Line,
+  XAxis,
+  YAxis,
+  Tooltip,
+  ResponsiveContainer,
+  CartesianGrid,
+} from "recharts";
+
+// Personal Trainer Tracker (Multi-Client + Login MVP)
+// ✅ Trainer login: full access (create clients, edit everything)
+// ✅ Client login: can log workouts + daily macros + progress; trainer can still edit their plan
+// ✅ Local persistence (localStorage) so you can run this without a backend.
+// ⚠️ Production: replace local auth/storage with Supabase/Firebase + DB + RLS.
+
+const LS_KEY = "pt_app_clients_auth_v1";
+
+function uid() {
+  return Math.random().toString(36).slice(2) + Date.now().toString(36);
+}
+
+function todayISO() {
+  const d = new Date();
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function fmtDate(iso) {
+  const [y, m, d] = iso.split("-").map((x) => parseInt(x, 10));
+  const dt = new Date(y, (m || 1) - 1, d || 1);
+  return dt.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function safeNumber(x, fallback = 0) {
+  const n = Number(x);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function clamp(n, min, max) {
+  return Math.max(min, Math.min(max, n));
+}
+
+function round1(n) {
+  return Math.round(n * 10) / 10;
+}
+
+function generateTempPassword() {
+  // friendly temp password for MVP (do NOT do this in production)
+  const a = Math.random().toString(36).slice(2, 6);
+  const b = Math.random().toString(36).slice(2, 6);
+  return `${a}-${b}`;
+}
+
+function defaultClientData() {
+  return {
+    macros: {
+      targets: { calories: 2000, protein: 150, carbs: 200, fat: 60 },
+      dailyLogs: {}, // iso -> { calories, protein, carbs, fat }
+    },
+    workouts: {
+      templates: [
+        {
+          id: "tpl_push",
+          name: "Push Day",
+          exercises: [
+            { id: uid(), name: "Bench Press", sets: 4, reps: 8, notes: "" },
+            { id: uid(), name: "Incline DB Press", sets: 3, reps: 10, notes: "" },
+            { id: uid(), name: "Shoulder Press", sets: 3, reps: 8, notes: "" },
+            { id: uid(), name: "Triceps Pushdown", sets: 3, reps: 12, notes: "" },
+          ],
+        },
+        {
+          id: "tpl_pull",
+          name: "Pull Day",
+          exercises: [
+            { id: uid(), name: "Lat Pulldown", sets: 4, reps: 10, notes: "" },
+            { id: uid(), name: "Barbell Row", sets: 4, reps: 8, notes: "" },
+            { id: uid(), name: "Face Pull", sets: 3, reps: 15, notes: "" },
+            { id: uid(), name: "Biceps Curl", sets: 3, reps: 12, notes: "" },
+          ],
+        },
+      ],
+      sessions: [],
+    },
+    progress: {
+      logs: [],
+    },
+  };
+}
+
+const DEFAULT_STATE = {
+  trainer: {
+    name: "",
+    units: "imperial", // imperial | metric
+  },
+  // Users (MVP local auth):
+  // role: "trainer" | "client"
+  // client users have clientId
+  users: [
+    {
+      id: "user_trainer_demo",
+      role: "trainer",
+      email: "trainer@demo.com",
+      password: "demo1234", // ⚠️ plain text for MVP only
+      name: "Trainer Demo",
+    },
+  ],
+  currentUserId: "user_trainer_demo",
+  clients: [{ id: "client_demo", name: "Demo Client", email: "client@demo.com" }],
+  activeClientId: "client_demo",
+  clientData: {
+    client_demo: defaultClientData(),
+  },
+};
+
+function loadState() {
+  try {
+    const raw = localStorage.getItem(LS_KEY);
+    if (!raw) return DEFAULT_STATE;
+    const parsed = JSON.parse(raw);
+
+    const merged = {
+      ...DEFAULT_STATE,
+      ...parsed,
+      trainer: { ...DEFAULT_STATE.trainer, ...(parsed.trainer || {}) },
+      users: parsed.users?.length ? parsed.users : DEFAULT_STATE.users,
+      currentUserId: parsed.currentUserId ?? DEFAULT_STATE.currentUserId,
+      clients: parsed.clients?.length ? parsed.clients : DEFAULT_STATE.clients,
+      activeClientId: parsed.activeClientId || DEFAULT_STATE.activeClientId,
+      clientData: parsed.clientData || DEFAULT_STATE.clientData,
+    };
+
+    // ensure each client has clientData
+    const nextClientData = { ...(merged.clientData || {}) };
+    (merged.clients || []).forEach((c) => {
+      if (!nextClientData[c.id]) nextClientData[c.id] = defaultClientData();
+    });
+    merged.clientData = nextClientData;
+
+    // ensure active client exists
+    const exists = (merged.clients || []).some((c) => c.id === merged.activeClientId);
+    if (!exists && merged.clients?.[0]) merged.activeClientId = merged.clients[0].id;
+
+    // ensure current user exists
+    const userExists = (merged.users || []).some((u) => u.id === merged.currentUserId);
+    if (!userExists) merged.currentUserId = null;
+
+    return merged;
+  } catch {
+    return DEFAULT_STATE;
+  }
+}
+
+function saveState(state) {
+  localStorage.setItem(LS_KEY, JSON.stringify(state));
+}
+
+function Pill({ label, value, sub }) {
+  return (
+    <div className="rounded-2xl border bg-white/60 backdrop-blur p-4 shadow-sm">
+      <div className="text-xs text-slate-500">{label}</div>
+      <div className="mt-1 text-2xl font-semibold text-slate-900">{value}</div>
+      {sub ? <div className="mt-1 text-xs text-slate-500">{sub}</div> : null}
+    </div>
+  );
+}
+
+function SectionTitle({ title, desc, right }) {
+  return (
+    <div className="flex items-start justify-between gap-3">
+      <div>
+        <div className="text-lg font-semibold text-slate-900">{title}</div>
+        {desc ? <div className="text-sm text-slate-500">{desc}</div> : null}
+      </div>
+      {right ? <div className="shrink-0">{right}</div> : null}
+    </div>
+  );
+}
+
+function TabButton({ active, onClick, children }) {
+  return (
+    <button
+      onClick={onClick}
+      className={`rounded-2xl px-4 py-2 text-sm font-medium transition shadow-sm border ${
+        active
+          ? "bg-slate-900 text-white border-slate-900"
+          : "bg-white/70 text-slate-700 border-slate-200 hover:bg-white"
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function TextInput({ label, value, onChange, placeholder, type = "text" }) {
+  return (
+    <label className="block">
+      <div className="text-xs text-slate-500">{label}</div>
+      <input
+        type={type}
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+        className="mt-1 w-full rounded-2xl border border-slate-200 bg-white/80 px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-slate-300"
+      />
+    </label>
+  );
+}
+
+function NumberInput({ label, value, onChange, placeholder, step = "1" }) {
+  return (
+    <label className="block">
+      <div className="text-xs text-slate-500">{label}</div>
+      <input
+        type="number"
+        step={step}
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+        className="mt-1 w-full rounded-2xl border border-slate-200 bg-white/80 px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-slate-300"
+      />
+    </label>
+  );
+}
+
+function SmallButton({ onClick, children, kind = "primary", disabled = false, title }) {
+  const base =
+    "rounded-2xl px-3 py-2 text-sm font-medium border shadow-sm transition";
+  const styles =
+    kind === "primary"
+      ? "bg-slate-900 text-white border-slate-900 hover:opacity-90"
+      : kind === "danger"
+      ? "bg-white text-rose-600 border-rose-200 hover:bg-rose-50"
+      : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50";
+  return (
+    <button
+      className={`${base} ${styles} ${disabled ? "opacity-50 cursor-not-allowed" : ""}`}
+      onClick={disabled ? undefined : onClick}
+      disabled={disabled}
+      title={title}
+    >
+      {children}
+    </button>
+  );
+}
+
+function Card({ children }) {
+  return (
+    <div className="rounded-3xl border border-slate-200 bg-white/70 backdrop-blur p-5 shadow-sm">
+      {children}
+    </div>
+  );
+}
+
+function EmptyState({ title, desc, action }) {
+  return (
+    <div className="rounded-3xl border border-dashed border-slate-300 bg-white/40 p-8 text-center">
+      <div className="text-base font-semibold text-slate-900">{title}</div>
+      <div className="mt-1 text-sm text-slate-500">{desc}</div>
+      {action ? <div className="mt-4 flex justify-center">{action}</div> : null}
+    </div>
+  );
+}
+
+export default function PersonalTrainerApp() {
+  const [state, setState] = useState(() => loadState());
+  const [tab, setTab] = useState("dashboard");
+  const [toast, setToast] = useState(null);
+  const toastTimer = useRef(null);
+
+  useEffect(() => {
+    saveState(state);
+  }, [state]);
+
+  useEffect(() => {
+    if (!toast) return;
+    clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), 2200);
+    return () => clearTimeout(toastTimer.current);
+  }, [toast]);
+
+  const today = todayISO();
+
+  const currentUser = useMemo(() => {
+    return (state.users || []).find((u) => u.id === state.currentUserId) || null;
+  }, [state.users, state.currentUserId]);
+
+  const isTrainer = currentUser?.role === "trainer";
+  const isClient = currentUser?.role === "client";
+
+  // Enforce active client based on login role
+  useEffect(() => {
+    if (!currentUser) return;
+    if (currentUser.role === "client" && currentUser.clientId) {
+      setState((s) => ({ ...s, activeClientId: currentUser.clientId }));
+    } else {
+      // if trainer and activeClientId missing, pick first
+      setState((s) => {
+        const exists = (s.clients || []).some((c) => c.id === s.activeClientId);
+        if (exists) return s;
+        return { ...s, activeClientId: s.clients?.[0]?.id || "" };
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.currentUserId]);
+
+  const units = state.trainer.units;
+  const trainerName = state.trainer.name || currentUser?.name || "Trainer";
+
+  const activeClient = useMemo(() => {
+    return (
+      (state.clients || []).find((c) => c.id === state.activeClientId) ||
+      state.clients?.[0] ||
+      null
+    );
+  }, [state.clients, state.activeClientId]);
+
+  const activeClientName = activeClient?.name || "Client";
+  const data = state.clientData?.[state.activeClientId] || defaultClientData();
+
+  const targets = data.macros.targets;
+  const todaysMacros = data.macros.dailyLogs[today] || {
+    calories: 0,
+    protein: 0,
+    carbs: 0,
+    fat: 0,
+  };
+  const remaining = {
+    calories: Math.max(0, safeNumber(targets.calories) - safeNumber(todaysMacros.calories)),
+    protein: Math.max(0, safeNumber(targets.protein) - safeNumber(todaysMacros.protein)),
+    carbs: Math.max(0, safeNumber(targets.carbs) - safeNumber(todaysMacros.carbs)),
+    fat: Math.max(0, safeNumber(targets.fat) - safeNumber(todaysMacros.fat)),
+  };
+
+  const weightSeries = useMemo(() => {
+    const logs = [...(data.progress.logs || [])]
+      .filter((x) => x.weight !== "" && x.weight !== null && x.weight !== undefined)
+      .map((x) => ({
+        dateISO: x.dateISO,
+        date: fmtDate(x.dateISO),
+        weight: safeNumber(x.weight, null),
+      }))
+      .filter((x) => x.weight !== null)
+      .sort((a, b) => (a.dateISO > b.dateISO ? 1 : -1));
+    return logs;
+  }, [data.progress.logs]);
+
+  const lastProgress = useMemo(() => {
+    const logs = [...(data.progress.logs || [])].sort((a, b) => (a.dateISO < b.dateISO ? 1 : -1));
+    return logs[0] || null;
+  }, [data.progress.logs]);
+
+  const lastWorkout = useMemo(() => {
+    const sessions = [...(data.workouts.sessions || [])].sort((a, b) => (a.dateISO < b.dateISO ? 1 : -1));
+    return sessions[0] || null;
+  }, [data.workouts.sessions]);
+
+  function notify(msg) {
+    setToast(msg);
+  }
+
+  // --- AUTH (MVP local) ---
+  function login(email, password) {
+    const e = (email || "").trim().toLowerCase();
+    const p = (password || "").trim();
+    const user = (state.users || []).find(
+      (u) => (u.email || "").toLowerCase() === e && u.password === p
+    );
+    if (!user) {
+      notify("Login failed");
+      return;
+    }
+    setState((s) => ({ ...s, currentUserId: user.id }));
+    notify("Logged in");
+  }
+
+  function logout() {
+    setState((s) => ({ ...s, currentUserId: null }));
+    setTab("dashboard");
+    notify("Logged out");
+  }
+
+  // --- State patch helpers ---
+  function setClient(clientId) {
+    // trainer only
+    if (!isTrainer) return;
+    setState((s) => ({ ...s, activeClientId: clientId }));
+    notify("Switched client");
+  }
+
+  function patchTrainer(patch) {
+    if (!isTrainer) return;
+    setState((s) => ({ ...s, trainer: { ...s.trainer, ...patch } }));
+    notify("Saved");
+  }
+
+  function patchClientData(clientId, patchFn) {
+    setState((s) => {
+      const current = s.clientData?.[clientId] || defaultClientData();
+      const next = patchFn(current);
+      return { ...s, clientData: { ...(s.clientData || {}), [clientId]: next } };
+    });
+  }
+
+  // Macros
+  function updateTargets(patch) {
+    // trainer only
+    if (!isTrainer) {
+      notify("Targets are trainer-managed");
+      return;
+    }
+    patchClientData(state.activeClientId, (cd) => ({
+      ...cd,
+      macros: { ...cd.macros, targets: { ...cd.macros.targets, ...patch } },
+    }));
+  }
+
+  function updateTodayMacros(patch) {
+    // both roles allowed
+    patchClientData(state.activeClientId, (cd) => {
+      const prev = cd.macros.dailyLogs[today] || { calories: 0, protein: 0, carbs: 0, fat: 0 };
+      const next = { ...prev, ...patch };
+      return {
+        ...cd,
+        macros: { ...cd.macros, dailyLogs: { ...cd.macros.dailyLogs, [today]: next } },
+      };
+    });
+  }
+
+  // Progress
+  function addProgressLog(log) {
+    patchClientData(state.activeClientId, (cd) => ({
+      ...cd,
+      progress: { ...cd.progress, logs: [{ id: uid(), ...log }, ...(cd.progress.logs || [])] },
+    }));
+    notify("Progress saved");
+  }
+
+  function deleteProgressLog(id) {
+    patchClientData(state.activeClientId, (cd) => ({
+      ...cd,
+      progress: { ...cd.progress, logs: (cd.progress.logs || []).filter((x) => x.id !== id) },
+    }));
+    notify("Progress deleted");
+  }
+
+  // Workouts
+  function addTemplate(template) {
+    // trainer only
+    if (!isTrainer) {
+      notify("Templates are trainer-managed");
+      return;
+    }
+    patchClientData(state.activeClientId, (cd) => ({
+      ...cd,
+      workouts: {
+        ...cd.workouts,
+        templates: [{ id: uid(), ...template }, ...(cd.workouts.templates || [])],
+      },
+    }));
+    notify("Template added");
+  }
+
+  function deleteTemplate(templateId) {
+    if (!isTrainer) {
+      notify("Templates are trainer-managed");
+      return;
+    }
+    patchClientData(state.activeClientId, (cd) => ({
+      ...cd,
+      workouts: { ...cd.workouts, templates: (cd.workouts.templates || []).filter((t) => t.id !== templateId) },
+    }));
+    notify("Template deleted");
+  }
+
+  function addSession(session) {
+    // both roles allowed
+    patchClientData(state.activeClientId, (cd) => ({
+      ...cd,
+      workouts: { ...cd.workouts, sessions: [{ id: uid(), ...session }, ...(cd.workouts.sessions || [])] },
+    }));
+    notify("Workout logged");
+  }
+
+  function deleteSession(sessionId) {
+    patchClientData(state.activeClientId, (cd) => ({
+      ...cd,
+      workouts: { ...cd.workouts, sessions: (cd.workouts.sessions || []).filter((x) => x.id !== sessionId) },
+    }));
+    notify("Workout deleted");
+  }
+
+  // Client management (trainer)
+  function addClient({ name, email }) {
+    if (!isTrainer) return;
+    const id = uid();
+    const tempPass = generateTempPassword();
+    const cleanEmail = (email || "").trim().toLowerCase();
+
+    setState((s) => {
+      const emailTaken = (s.users || []).some((u) => (u.email || "").toLowerCase() === cleanEmail);
+      const nextUsers = [...(s.users || [])];
+      if (cleanEmail && !emailTaken) {
+        nextUsers.unshift({
+          id: uid(),
+          role: "client",
+          email: cleanEmail,
+          password: tempPass,
+          name: name,
+          clientId: id,
+        });
+      }
+
+      return {
+        ...s,
+        clients: [{ id, name, email: cleanEmail }, ...(s.clients || [])],
+        activeClientId: id,
+        clientData: { ...(s.clientData || {}), [id]: defaultClientData() },
+        users: nextUsers,
+      };
+    });
+
+    notify(cleanEmail ? `Client added (temp password copied in Settings)` : "Client added");
+
+    // We can’t auto-copy to clipboard reliably without user gesture in all environments,
+    // so we surface it in UI under Settings as “Client Credentials”.
+    setState((s) => ({ ...s, _lastTempPassword: { email: cleanEmail, password: tempPass } }));
+  }
+
+  function deleteClient(clientId) {
+    if (!isTrainer) return;
+    setState((s) => {
+      const nextClients = (s.clients || []).filter((c) => c.id !== clientId);
+      const nextClientData = { ...(s.clientData || {}) };
+      delete nextClientData[clientId];
+
+      // also remove any client-user tied to this client
+      const nextUsers = (s.users || []).filter((u) => u.clientId !== clientId);
+
+      const nextActive = s.activeClientId === clientId ? nextClients[0]?.id || "" : s.activeClientId;
+      return { ...s, clients: nextClients, clientData: nextClientData, users: nextUsers, activeClientId: nextActive };
+    });
+    notify("Client deleted");
+  }
+
+  function updateClient(clientId, patch) {
+    if (!isTrainer) return;
+    setState((s) => ({
+      ...s,
+      clients: (s.clients || []).map((c) => (c.id === clientId ? { ...c, ...patch } : c)),
+    }));
+    notify("Client updated");
+  }
+
+  function resetClientPasswordByEmail(email) {
+    if (!isTrainer) return;
+    const e = (email || "").trim().toLowerCase();
+    if (!e) return;
+    const tempPass = generateTempPassword();
+    setState((s) => ({
+      ...s,
+      users: (s.users || []).map((u) => ((u.email || "").toLowerCase() === e ? { ...u, password: tempPass } : u)),
+      _lastTempPassword: { email: e, password: tempPass },
+    }));
+    notify("Password reset (see Settings) ");
+  }
+
+  // Backup (trainer only for MVP)
+  function exportJSON() {
+    const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `pt-tracker-export-${today}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    notify("Exported");
+  }
+
+  function importJSON(file) {
+    if (!isTrainer) {
+      notify("Import is trainer-only");
+      return;
+    }
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || ""));
+        const merged = {
+          ...DEFAULT_STATE,
+          ...parsed,
+          trainer: { ...DEFAULT_STATE.trainer, ...(parsed.trainer || {}) },
+          users: parsed.users?.length ? parsed.users : DEFAULT_STATE.users,
+          clients: parsed.clients?.length ? parsed.clients : DEFAULT_STATE.clients,
+          clientData: parsed.clientData || DEFAULT_STATE.clientData,
+          currentUserId: parsed.currentUserId ?? DEFAULT_STATE.currentUserId,
+          activeClientId: parsed.activeClientId || DEFAULT_STATE.activeClientId,
+        };
+        setState(merged);
+        notify("Imported");
+      } catch {
+        notify("Import failed (invalid JSON)");
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  function resetAll() {
+    if (!isTrainer) {
+      notify("Reset is trainer-only");
+      return;
+    }
+    setState(DEFAULT_STATE);
+    notify("Reset complete");
+  }
+
+  if (!currentUser) {
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-slate-50 via-white to-slate-100">
+        <div className="mx-auto max-w-6xl px-4 py-6">
+          <LoginCard onLogin={login} />
+          <div className="mt-6 text-center text-xs text-slate-500">
+            Demo trainer login: trainer@demo.com / demo1234
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const headerSubtitle = isTrainer
+    ? "Trainer portal — switch clients and edit their plans"
+    : "Client portal — log workouts + macros";
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-slate-50 via-white to-slate-100">
+      <div className="mx-auto max-w-6xl px-4 py-6">
+        <header className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+          <div>
+            <div className="text-2xl font-semibold text-slate-900">Trainer Tracker</div>
+            <div className="text-sm text-slate-500">{headerSubtitle}</div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {isTrainer ? (
+              <div className="rounded-2xl border border-slate-200 bg-white/70 px-3 py-2 text-sm shadow-sm">
+                <div className="text-[11px] text-slate-500">Active client</div>
+                <select
+                  value={state.activeClientId}
+                  onChange={(e) => setClient(e.target.value)}
+                  className="mt-1 w-full bg-transparent text-sm font-medium text-slate-900 outline-none"
+                >
+                  {(state.clients || []).map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-slate-200 bg-white/70 px-3 py-2 text-sm shadow-sm">
+                <div className="text-[11px] text-slate-500">Logged in as</div>
+                <div className="mt-1 text-sm font-medium text-slate-900">{activeClientName}</div>
+              </div>
+            )}
+
+            <TabButton active={tab === "dashboard"} onClick={() => setTab("dashboard")}>
+              Dashboard
+            </TabButton>
+            <TabButton active={tab === "workouts"} onClick={() => setTab("workouts")}>
+              Workouts
+            </TabButton>
+            <TabButton active={tab === "macros"} onClick={() => setTab("macros")}>
+              Macros
+            </TabButton>
+            <TabButton active={tab === "progress"} onClick={() => setTab("progress")}>
+              Progress
+            </TabButton>
+            <TabButton active={tab === "settings"} onClick={() => setTab("settings")}>
+              Settings
+            </TabButton>
+
+            <SmallButton kind="secondary" onClick={logout}>
+              Logout
+            </SmallButton>
+          </div>
+        </header>
+
+        <main className="mt-6">
+          {tab === "dashboard" ? (
+            <Dashboard
+              isTrainer={isTrainer}
+              trainerName={trainerName}
+              clientName={activeClientName}
+              units={units}
+              targets={targets}
+              todaysMacros={todaysMacros}
+              remaining={remaining}
+              lastWorkout={lastWorkout}
+              lastProgress={lastProgress}
+              weightSeries={weightSeries}
+              onGo={(t) => setTab(t)}
+            />
+          ) : null}
+
+          {tab === "workouts" ? (
+            <WorkoutsTab
+              isTrainer={isTrainer}
+              units={units}
+              templates={data.workouts.templates || []}
+              sessions={data.workouts.sessions || []}
+              onAddTemplate={addTemplate}
+              onDeleteTemplate={deleteTemplate}
+              onAddSession={addSession}
+              onDeleteSession={deleteSession}
+            />
+          ) : null}
+
+          {tab === "macros" ? (
+            <MacrosTab
+              isTrainer={isTrainer}
+              targets={targets}
+              todaysMacros={todaysMacros}
+              remaining={remaining}
+              onUpdateTargets={updateTargets}
+              onUpdateToday={updateTodayMacros}
+            />
+          ) : null}
+
+          {tab === "progress" ? (
+            <ProgressTab
+              units={units}
+              logs={data.progress.logs || []}
+              weightSeries={weightSeries}
+              onAddLog={addProgressLog}
+              onDeleteLog={deleteProgressLog}
+            />
+          ) : null}
+
+          {tab === "settings" ? (
+            <SettingsTab
+              isTrainer={isTrainer}
+              trainer={state.trainer}
+              currentUser={currentUser}
+              clients={state.clients || []}
+              activeClientId={state.activeClientId}
+              lastTempPassword={state._lastTempPassword || null}
+              onUpdateTrainer={patchTrainer}
+              onAddClient={addClient}
+              onDeleteClient={deleteClient}
+              onUpdateClient={updateClient}
+              onResetClientPasswordByEmail={resetClientPasswordByEmail}
+              onExport={exportJSON}
+              onImport={importJSON}
+              onReset={resetAll}
+            />
+          ) : null}
+        </main>
+
+        {toast ? (
+          <div className="fixed bottom-5 left-1/2 -translate-x-1/2 rounded-2xl bg-slate-900 px-4 py-2 text-sm text-white shadow-lg">
+            {toast}
+          </div>
+        ) : null}
+
+        <footer className="mt-10 pb-6 text-center text-xs text-slate-500">
+          MVP uses local auth + storage. Production: Supabase/Firebase Auth + database + permissions.
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+function LoginCard({ onLogin }) {
+  const [email, setEmail] = useState("trainer@demo.com");
+  const [password, setPassword] = useState("demo1234");
+
+  return (
+    <div className="mx-auto max-w-md">
+      <Card>
+        <SectionTitle title="Sign in" desc="Trainer or client login" />
+        <div className="mt-4 grid gap-3">
+          <TextInput label="Email" value={email} onChange={setEmail} placeholder="you@email.com" type="email" />
+          <TextInput label="Password" value={password} onChange={setPassword} placeholder="••••••••" type="password" />
+          <SmallButton onClick={() => onLogin(email, password)}>Login</SmallButton>
+          <div className="text-xs text-slate-500">
+            In this MVP, trainer creates client logins (email + temp password).
+          </div>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function Dashboard({
+  isTrainer,
+  trainerName,
+  clientName,
+  units,
+  targets,
+  todaysMacros,
+  remaining,
+  lastWorkout,
+  lastProgress,
+  weightSeries,
+  onGo,
+}) {
+  const lastWeight =
+    lastProgress?.weight !== undefined && lastProgress?.weight !== ""
+      ? safeNumber(lastProgress.weight, null)
+      : null;
+
+  const firstWeight = weightSeries.length ? weightSeries[0]?.weight : null;
+  const latestWeight = weightSeries.length ? weightSeries[weightSeries.length - 1]?.weight : null;
+  const delta = firstWeight !== null && latestWeight !== null ? round1(latestWeight - firstWeight) : null;
+
+  return (
+    <div className="grid gap-5 lg:grid-cols-3">
+      <Card>
+        <SectionTitle
+          title={`${isTrainer ? trainerName : "Client"} • ${clientName}`}
+          desc={`Today is ${new Date().toLocaleDateString(undefined, {
+            weekday: "long",
+            month: "long",
+            day: "numeric",
+          })}.`}
+          right={
+            isTrainer ? (
+              <SmallButton kind="secondary" onClick={() => onGo("settings")}>
+                Manage clients
+              </SmallButton>
+            ) : null
+          }
+        />
+
+        <div className="mt-4 grid gap-3">
+          <div className="grid grid-cols-2 gap-3">
+            <Pill
+              label="Calories"
+              value={`${safeNumber(todaysMacros.calories)}/${safeNumber(targets.calories)}`}
+              sub={`${remaining.calories} left`}
+            />
+            <Pill
+              label="Protein (g)"
+              value={`${safeNumber(todaysMacros.protein)}/${safeNumber(targets.protein)}`}
+              sub={`${remaining.protein} left`}
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <Pill
+              label="Carbs (g)"
+              value={`${safeNumber(todaysMacros.carbs)}/${safeNumber(targets.carbs)}`}
+              sub={`${remaining.carbs} left`}
+            />
+            <Pill
+              label="Fat (g)"
+              value={`${safeNumber(todaysMacros.fat)}/${safeNumber(targets.fat)}`}
+              sub={`${remaining.fat} left`}
+            />
+          </div>
+        </div>
+
+        <div className="mt-5 flex flex-wrap gap-2">
+          <SmallButton onClick={() => onGo("macros")}>Log macros</SmallButton>
+          <SmallButton kind="secondary" onClick={() => onGo("workouts")}>
+            Log workout
+          </SmallButton>
+          <SmallButton kind="secondary" onClick={() => onGo("progress")}>
+            Log progress
+          </SmallButton>
+        </div>
+
+        {!isTrainer ? (
+          <div className="mt-4 text-xs text-slate-500">
+            Targets + workout templates are set by your trainer.
+          </div>
+        ) : null}
+      </Card>
+
+      <Card>
+        <SectionTitle title="Latest workout" desc="Most recent session" />
+        <div className="mt-4">
+          {lastWorkout ? (
+            <div className="rounded-3xl border border-slate-200 bg-white/70 p-4">
+              <div className="flex items-center justify-between">
+                <div className="font-semibold text-slate-900">{lastWorkout.templateName}</div>
+                <div className="text-xs text-slate-500">{fmtDate(lastWorkout.dateISO)}</div>
+              </div>
+              <div className="mt-2 text-sm text-slate-600">{lastWorkout.entries?.length || 0} exercises logged</div>
+              {lastWorkout.notes ? <div className="mt-2 text-sm text-slate-500">“{lastWorkout.notes}”</div> : null}
+              <div className="mt-3">
+                <SmallButton kind="secondary" onClick={() => onGo("workouts")}>
+                  View workouts
+                </SmallButton>
+              </div>
+            </div>
+          ) : (
+            <EmptyState
+              title="No workouts yet"
+              desc="Log the first session to start tracking progression."
+              action={<SmallButton onClick={() => onGo("workouts")}>Log a workout</SmallButton>}
+            />
+          )}
+        </div>
+      </Card>
+
+      <Card>
+        <SectionTitle title="Weight trend" desc={`Progress over time (${units === "metric" ? "kg" : "lb"})`} />
+        <div className="mt-4">
+          {weightSeries.length >= 2 ? (
+            <>
+              <div className="grid grid-cols-3 gap-3">
+                <Pill label="Start" value={firstWeight} />
+                <Pill label="Latest" value={latestWeight} />
+                <Pill
+                  label="Change"
+                  value={`${delta > 0 ? "+" : ""}${delta}`}
+                  sub={delta === 0 ? "steady" : delta > 0 ? "up" : "down"}
+                />
+              </div>
+              <div className="mt-4 h-48 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <LineChart data={weightSeries} margin={{ top: 10, right: 10, left: -10, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" />
+                    <XAxis dataKey="date" tick={{ fontSize: 12 }} />
+                    <YAxis tick={{ fontSize: 12 }} domain={["dataMin", "dataMax"]} />
+                    <Tooltip />
+                    <Line type="monotone" dataKey="weight" strokeWidth={2} dot={false} />
+                  </LineChart>
+                </ResponsiveContainer>
+              </div>
+            </>
+          ) : (
+            <EmptyState
+              title={lastWeight !== null ? `Latest weight: ${lastWeight}` : "No weight logs yet"}
+              desc="Add at least 2 entries to see a trend line."
+              action={<SmallButton onClick={() => onGo("progress")}>Log progress</SmallButton>}
+            />
+          )}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function WorkoutsTab({
+  isTrainer,
+  units,
+  templates,
+  sessions,
+  onAddTemplate,
+  onDeleteTemplate,
+  onAddSession,
+  onDeleteSession,
+}) {
+  const [mode, setMode] = useState("log");
+
+  useEffect(() => {
+    if (!isTrainer && mode === "templates") setMode("log");
+  }, [isTrainer, mode]);
+
+  const [selectedTemplateId, setSelectedTemplateId] = useState(templates[0]?.id || "");
+  const selectedTemplate = templates.find((t) => t.id === selectedTemplateId) || null;
+
+  const [dateISO, setDateISO] = useState(todayISO());
+  const [notes, setNotes] = useState("");
+  const [entries, setEntries] = useState(() => {
+    const t = templates[0];
+    if (!t) return [];
+    return t.exercises.map((ex) => ({
+      exerciseName: ex.name,
+      sets: Array.from({ length: safeNumber(ex.sets, 3) }, () => ({ reps: ex.reps ?? 10, weight: 0 })),
+    }));
+  });
+
+  useEffect(() => {
+    if (!selectedTemplate) {
+      setEntries([]);
+      return;
+    }
+    setEntries(
+      selectedTemplate.exercises.map((ex) => ({
+        exerciseName: ex.name,
+        sets: Array.from({ length: safeNumber(ex.sets, 3) }, () => ({ reps: ex.reps ?? 10, weight: 0 })),
+      }))
+    );
+  }, [selectedTemplateId]);
+
+  const [tplName, setTplName] = useState("");
+  const [tplExercises, setTplExercises] = useState([{ id: uid(), name: "", sets: 3, reps: 10, notes: "" }]);
+
+  function addExerciseRow() {
+    setTplExercises((x) => [...x, { id: uid(), name: "", sets: 3, reps: 10, notes: "" }]);
+  }
+
+  function updateExerciseRow(id, patch) {
+    setTplExercises((xs) => xs.map((x) => (x.id === id ? { ...x, ...patch } : x)));
+  }
+
+  function removeExerciseRow(id) {
+    setTplExercises((xs) => xs.filter((x) => x.id !== id));
+  }
+
+  function createTemplate() {
+    const cleaned = {
+      name: (tplName || "").trim(),
+      exercises: tplExercises
+        .map((x) => ({
+          ...x,
+          name: (x.name || "").trim(),
+          sets: clamp(safeNumber(x.sets, 3), 1, 12),
+          reps: clamp(safeNumber(x.reps, 10), 1, 50),
+          notes: (x.notes || "").trim(),
+        }))
+        .filter((x) => x.name),
+    };
+    if (!cleaned.name || !cleaned.exercises.length) return;
+    onAddTemplate(cleaned);
+    setTplName("");
+    setTplExercises([{ id: uid(), name: "", sets: 3, reps: 10, notes: "" }]);
+  }
+
+  function submitSession() {
+    if (!selectedTemplate) return;
+    const cleanedEntries = entries
+      .map((e) => ({
+        ...e,
+        exerciseName: (e.exerciseName || "").trim(),
+        sets: (e.sets || []).map((s) => ({
+          reps: clamp(safeNumber(s.reps, 0), 0, 100),
+          weight: clamp(safeNumber(s.weight, 0), 0, 2000),
+        })),
+      }))
+      .filter((e) => e.exerciseName);
+
+    onAddSession({
+      dateISO,
+      templateId: selectedTemplate.id,
+      templateName: selectedTemplate.name,
+      notes: notes.trim(),
+      entries: cleanedEntries,
+    });
+
+    setNotes("");
+    setDateISO(todayISO());
+  }
+
+  const recentSessions = useMemo(() => {
+    return [...(sessions || [])].sort((a, b) => (a.dateISO < b.dateISO ? 1 : -1)).slice(0, 8);
+  }, [sessions]);
+
+  return (
+    <div className="grid gap-5 lg:grid-cols-3">
+      <Card>
+        <SectionTitle
+          title="Workouts"
+          desc={isTrainer ? "Templates → log sessions fast" : "Log your sessions"}
+          right={
+            <div className="flex gap-2">
+              <SmallButton kind={mode === "log" ? "primary" : "secondary"} onClick={() => setMode("log")}>
+                Log
+              </SmallButton>
+              <SmallButton
+                kind={mode === "templates" ? "primary" : "secondary"}
+                onClick={() => setMode("templates")}
+                disabled={!isTrainer}
+                title={!isTrainer ? "Templates are trainer-managed" : undefined}
+              >
+                Templates
+              </SmallButton>
+            </div>
+          }
+        />
+
+        <div className="mt-4">
+          {mode === "log" ? (
+            <div className="grid gap-3">
+              {templates.length ? (
+                <>
+                  <label className="block">
+                    <div className="text-xs text-slate-500">Template</div>
+                    <select
+                      className="mt-1 w-full rounded-2xl border border-slate-200 bg-white/80 px-3 py-2 text-sm"
+                      value={selectedTemplateId}
+                      onChange={(e) => setSelectedTemplateId(e.target.value)}
+                    >
+                      {templates.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="block">
+                    <div className="text-xs text-slate-500">Date</div>
+                    <input
+                      type="date"
+                      value={dateISO}
+                      onChange={(e) => setDateISO(e.target.value)}
+                      className="mt-1 w-full rounded-2xl border border-slate-200 bg-white/80 px-3 py-2 text-sm"
+                    />
+                  </label>
+
+                  <label className="block">
+                    <div className="text-xs text-slate-500">Notes (optional)</div>
+                    <textarea
+                      value={notes}
+                      onChange={(e) => setNotes(e.target.value)}
+                      rows={3}
+                      className="mt-1 w-full rounded-2xl border border-slate-200 bg-white/80 px-3 py-2 text-sm"
+                      placeholder="How did it feel? Any PRs?"
+                    />
+                  </label>
+
+                  <div className="mt-1 rounded-3xl border border-slate-200 bg-white/70 p-3">
+                    <div className="text-sm font-semibold text-slate-900">Exercises</div>
+                    <div className="mt-2 grid gap-3">
+                      {entries.map((e, idx) => (
+                        <div key={idx} className="rounded-3xl border border-slate-200 bg-white/60 p-3">
+                          <div>
+                            <div className="text-sm font-semibold text-slate-900">{e.exerciseName}</div>
+                            <div className="text-xs text-slate-500">Reps + weight per set ({units === "metric" ? "kg" : "lb"})</div>
+                          </div>
+                          <div className="mt-2 grid gap-2">
+                            {(e.sets || []).map((s, sIdx) => (
+                              <div key={sIdx} className="grid grid-cols-2 gap-2">
+                                <NumberInput
+                                  label={`Set ${sIdx + 1} reps`}
+                                  value={s.reps}
+                                  onChange={(v) => {
+                                    setEntries((xs) =>
+                                      xs.map((x, xIdx) =>
+                                        xIdx === idx
+                                          ? {
+                                              ...x,
+                                              sets: x.sets.map((ss, ssIdx) => (ssIdx === sIdx ? { ...ss, reps: v } : ss)),
+                                            }
+                                          : x
+                                      )
+                                    );
+                                  }}
+                                />
+                                <NumberInput
+                                  label={`Set ${sIdx + 1} weight (${units === "metric" ? "kg" : "lb"})`}
+                                  value={s.weight}
+                                  onChange={(v) => {
+                                    setEntries((xs) =>
+                                      xs.map((x, xIdx) =>
+                                        xIdx === idx
+                                          ? {
+                                              ...x,
+                                              sets: x.sets.map((ss, ssIdx) => (ssIdx === sIdx ? { ...ss, weight: v } : ss)),
+                                            }
+                                          : x
+                                      )
+                                    );
+                                  }}
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="mt-2 flex gap-2">
+                    <SmallButton onClick={submitSession}>Save session</SmallButton>
+                    {isTrainer ? (
+                      <SmallButton kind="secondary" onClick={() => setMode("templates")}>
+                        Manage templates
+                      </SmallButton>
+                    ) : null}
+                  </div>
+                </>
+              ) : (
+                <EmptyState
+                  title="No templates"
+                  desc={isTrainer ? "Create a template first." : "Your trainer hasn’t added templates yet."}
+                  action={isTrainer ? <SmallButton onClick={() => setMode("templates")}>Create template</SmallButton> : null}
+                />
+              )}
+            </div>
+          ) : (
+            <div className="grid gap-3">
+              <TextInput label="Template name" value={tplName} onChange={setTplName} placeholder="e.g., Lower Body Strength" />
+              <div className="rounded-3xl border border-slate-200 bg-white/70 p-3">
+                <div className="flex items-center justify-between">
+                  <div className="text-sm font-semibold text-slate-900">Exercises</div>
+                  <SmallButton kind="secondary" onClick={addExerciseRow}>
+                    Add
+                  </SmallButton>
+                </div>
+                <div className="mt-3 grid gap-3">
+                  {tplExercises.map((ex) => (
+                    <div key={ex.id} className="rounded-3xl border border-slate-200 bg-white/60 p-3">
+                      <div className="grid gap-2 md:grid-cols-4">
+                        <TextInput
+                          label="Exercise"
+                          value={ex.name}
+                          onChange={(v) => updateExerciseRow(ex.id, { name: v })}
+                          placeholder="e.g., Back Squat"
+                        />
+                        <NumberInput label="Sets" value={ex.sets} onChange={(v) => updateExerciseRow(ex.id, { sets: v })} />
+                        <NumberInput
+                          label="Target reps"
+                          value={ex.reps}
+                          onChange={(v) => updateExerciseRow(ex.id, { reps: v })}
+                        />
+                        <TextInput
+                          label="Notes"
+                          value={ex.notes}
+                          onChange={(v) => updateExerciseRow(ex.id, { notes: v })}
+                          placeholder="tempo, RPE, etc."
+                        />
+                      </div>
+                      <div className="mt-2 flex justify-end">
+                        <SmallButton kind="danger" onClick={() => removeExerciseRow(ex.id)}>
+                          Remove
+                        </SmallButton>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div className="flex gap-2">
+                <SmallButton onClick={createTemplate}>Save template</SmallButton>
+                <SmallButton kind="secondary" onClick={() => setMode("log")}>
+                  Back
+                </SmallButton>
+              </div>
+
+              <div className="mt-4">
+                <div className="text-sm font-semibold text-slate-900">Templates</div>
+                <div className="mt-2 grid gap-2">
+                  {templates.length ? (
+                    templates.map((t) => (
+                      <div key={t.id} className="rounded-3xl border border-slate-200 bg-white/60 p-3">
+                        <div className="flex items-start justify-between gap-3">
+                          <div>
+                            <div className="font-semibold text-slate-900">{t.name}</div>
+                            <div className="text-xs text-slate-500">{t.exercises?.length || 0} exercises</div>
+                          </div>
+                          <SmallButton kind="danger" onClick={() => onDeleteTemplate(t.id)}>
+                            Delete
+                          </SmallButton>
+                        </div>
+                      </div>
+                    ))
+                  ) : (
+                    <div className="text-sm text-slate-500">No templates.</div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </Card>
+
+      <Card>
+        <SectionTitle title="Recent sessions" desc="Last 8" />
+        <div className="mt-4 grid gap-2">
+          {recentSessions.length ? (
+            recentSessions.map((s) => (
+              <div key={s.id} className="rounded-3xl border border-slate-200 bg-white/60 p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="font-semibold text-slate-900">{s.templateName}</div>
+                    <div className="text-xs text-slate-500">
+                      {fmtDate(s.dateISO)} • {(s.entries?.length || 0)} exercises
+                    </div>
+                  </div>
+                  <SmallButton kind="danger" onClick={() => onDeleteSession(s.id)}>
+                    Delete
+                  </SmallButton>
+                </div>
+                {s.notes ? <div className="mt-2 text-sm text-slate-600">“{s.notes}”</div> : null}
+              </div>
+            ))
+          ) : (
+            <EmptyState title="No sessions" desc="Log a session to see history." />
+          )}
+        </div>
+      </Card>
+
+      <Card>
+        <SectionTitle title="Production build" desc="What to add next" />
+        <ul className="mt-4 list-disc pl-5 text-sm text-slate-600 space-y-2">
+          <li>Supabase/Firebase Auth (trainer + clients)</li>
+          <li>Database + row-level security permissions</li>
+          <li>Audit log (trainer edits, client logs)</li>
+          <li>Messaging + check-in forms</li>
+        </ul>
+      </Card>
+    </div>
+  );
+}
+
+function MacrosTab({ isTrainer, targets, todaysMacros, remaining, onUpdateTargets, onUpdateToday }) {
+  const [editMode, setEditMode] = useState(false);
+  const [draft, setDraft] = useState(targets);
+
+  useEffect(() => {
+    setDraft(targets);
+  }, [targets]);
+
+  useEffect(() => {
+    if (!isTrainer && editMode) setEditMode(false);
+  }, [isTrainer, editMode]);
+
+  function saveTargets() {
+    onUpdateTargets({
+      calories: clamp(safeNumber(draft.calories, 0), 0, 20000),
+      protein: clamp(safeNumber(draft.protein, 0), 0, 1000),
+      carbs: clamp(safeNumber(draft.carbs, 0), 0, 2000),
+      fat: clamp(safeNumber(draft.fat, 0), 0, 500),
+    });
+    setEditMode(false);
+  }
+
+  return (
+    <div className="grid gap-5 lg:grid-cols-3">
+      <Card>
+        <SectionTitle
+          title="Today’s macros"
+          desc={`Log intake for ${todayISO()}`}
+          right={
+            <SmallButton
+              kind="secondary"
+              disabled={!isTrainer}
+              title={!isTrainer ? "Targets are trainer-managed" : undefined}
+              onClick={() => setEditMode((x) => !x)}
+            >
+              {editMode ? "Close" : "Edit targets"}
+            </SmallButton>
+          }
+        />
+
+        <div className="mt-4 grid gap-3">
+          <div className="grid grid-cols-2 gap-3">
+            <NumberInput label="Calories" value={todaysMacros.calories} onChange={(v) => onUpdateToday({ calories: v })} />
+            <div className="rounded-2xl border bg-white/60 p-3">
+              <div className="text-xs text-slate-500">Remaining</div>
+              <div className="mt-1 text-xl font-semibold text-slate-900">{remaining.calories}</div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <NumberInput label="Protein (g)" value={todaysMacros.protein} onChange={(v) => onUpdateToday({ protein: v })} />
+            <div className="rounded-2xl border bg-white/60 p-3">
+              <div className="text-xs text-slate-500">Remaining</div>
+              <div className="mt-1 text-xl font-semibold text-slate-900">{remaining.protein} g</div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <NumberInput label="Carbs (g)" value={todaysMacros.carbs} onChange={(v) => onUpdateToday({ carbs: v })} />
+            <div className="rounded-2xl border bg-white/60 p-3">
+              <div className="text-xs text-slate-500">Remaining</div>
+              <div className="mt-1 text-xl font-semibold text-slate-900">{remaining.carbs} g</div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <NumberInput label="Fat (g)" value={todaysMacros.fat} onChange={(v) => onUpdateToday({ fat: v })} />
+            <div className="rounded-2xl border bg-white/60 p-3">
+              <div className="text-xs text-slate-500">Remaining</div>
+              <div className="mt-1 text-xl font-semibold text-slate-900">{remaining.fat} g</div>
+            </div>
+          </div>
+        </div>
+      </Card>
+
+      <Card>
+        <SectionTitle title="Targets" desc={isTrainer ? "Daily goals" : "Set by your trainer"} />
+        <div className="mt-4 grid gap-3">
+          {isTrainer && editMode ? (
+            <>
+              <NumberInput label="Calories" value={draft.calories} onChange={(v) => setDraft((d) => ({ ...d, calories: v }))} />
+              <NumberInput label="Protein (g)" value={draft.protein} onChange={(v) => setDraft((d) => ({ ...d, protein: v }))} />
+              <NumberInput label="Carbs (g)" value={draft.carbs} onChange={(v) => setDraft((d) => ({ ...d, carbs: v }))} />
+              <NumberInput label="Fat (g)" value={draft.fat} onChange={(v) => setDraft((d) => ({ ...d, fat: v }))} />
+              <div className="flex gap-2">
+                <SmallButton onClick={saveTargets}>Save</SmallButton>
+                <SmallButton kind="secondary" onClick={() => setEditMode(false)}>
+                  Cancel
+                </SmallButton>
+              </div>
+            </>
+          ) : (
+            <div className="grid grid-cols-2 gap-3">
+              <Pill label="Calories" value={safeNumber(targets.calories)} />
+              <Pill label="Protein" value={safeNumber(targets.protein)} />
+              <Pill label="Carbs" value={safeNumber(targets.carbs)} />
+              <Pill label="Fat" value={safeNumber(targets.fat)} />
+            </div>
+          )}
+        </div>
+
+        <div className="mt-5 rounded-3xl border border-slate-200 bg-white/60 p-4">
+          <div className="text-sm font-semibold text-slate-900">Macro check</div>
+          <div className="mt-1 text-sm text-slate-600">Calories ≈ P×4 + C×4 + F×9</div>
+          <div className="mt-2 text-sm text-slate-700">
+            Current: {safeNumber(targets.protein) * 4 + safeNumber(targets.carbs) * 4 + safeNumber(targets.fat) * 9} kcal
+          </div>
+        </div>
+      </Card>
+
+      <Card>
+        <SectionTitle title="How it works" desc="Client logging + trainer editing" />
+        <div className="mt-4 text-sm text-slate-600 space-y-2">
+          <p>Clients log their daily macros and workouts.</p>
+          <p>Trainer sets targets + templates, and can edit anything during check-ins.</p>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function ProgressTab({ units, logs, weightSeries, onAddLog, onDeleteLog }) {
+  const [dateISO, setDateISO] = useState(todayISO());
+  const [weight, setWeight] = useState("");
+  const [waist, setWaist] = useState("");
+  const [hips, setHips] = useState("");
+  const [chest, setChest] = useState("");
+  const [notes, setNotes] = useState("");
+
+  function submit() {
+    onAddLog({
+      dateISO,
+      weight: weight === "" ? "" : safeNumber(weight, ""),
+      waist: waist === "" ? "" : safeNumber(waist, ""),
+      hips: hips === "" ? "" : safeNumber(hips, ""),
+      chest: chest === "" ? "" : safeNumber(chest, ""),
+      notes: notes.trim(),
+    });
+    setWeight("");
+    setWaist("");
+    setHips("");
+    setChest("");
+    setNotes("");
+    setDateISO(todayISO());
+  }
+
+  const recent = useMemo(() => {
+    return [...(logs || [])].sort((a, b) => (a.dateISO < b.dateISO ? 1 : -1)).slice(0, 10);
+  }, [logs]);
+
+  return (
+    <div className="grid gap-5 lg:grid-cols-3">
+      <Card>
+        <SectionTitle title="Log progress" desc="Weight + measurements" />
+        <div className="mt-4 grid gap-3">
+          <label className="block">
+            <div className="text-xs text-slate-500">Date</div>
+            <input
+              type="date"
+              value={dateISO}
+              onChange={(e) => setDateISO(e.target.value)}
+              className="mt-1 w-full rounded-2xl border border-slate-200 bg-white/80 px-3 py-2 text-sm"
+            />
+          </label>
+
+          <div className="grid grid-cols-2 gap-3">
+            <NumberInput label={`Weight (${units === "metric" ? "kg" : "lb"})`} value={weight} onChange={setWeight} step="0.1" />
+            <div className="rounded-2xl border bg-white/60 p-3">
+              <div className="text-xs text-slate-500">Units</div>
+              <div className="mt-1 text-xl font-semibold text-slate-900">{units === "metric" ? "Metric" : "Imperial"}</div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-3">
+            <NumberInput label="Waist" value={waist} onChange={setWaist} step="0.1" />
+            <NumberInput label="Hips" value={hips} onChange={setHips} step="0.1" />
+            <NumberInput label="Chest" value={chest} onChange={setChest} step="0.1" />
+          </div>
+
+          <label className="block">
+            <div className="text-xs text-slate-500">Notes</div>
+            <textarea
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              rows={3}
+              className="mt-1 w-full rounded-2xl border border-slate-200 bg-white/80 px-3 py-2 text-sm"
+              placeholder="Energy, sleep, recovery, etc."
+            />
+          </label>
+
+          <SmallButton onClick={submit}>Save</SmallButton>
+        </div>
+      </Card>
+
+      <Card>
+        <SectionTitle title="Weight chart" desc="Trend line" />
+        <div className="mt-4">
+          {weightSeries.length >= 2 ? (
+            <div className="h-64 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={weightSeries} margin={{ top: 10, right: 10, left: -10, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis dataKey="date" tick={{ fontSize: 12 }} />
+                  <YAxis tick={{ fontSize: 12 }} domain={["dataMin", "dataMax"]} />
+                  <Tooltip />
+                  <Line type="monotone" dataKey="weight" strokeWidth={2} dot={false} />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          ) : (
+            <EmptyState title="Add 2+ entries" desc="Then the chart will appear here." />
+          )}
+        </div>
+      </Card>
+
+      <Card>
+        <SectionTitle title="Recent progress" desc="Last 10" />
+        <div className="mt-4 grid gap-2">
+          {recent.length ? (
+            recent.map((x) => (
+              <div key={x.id} className="rounded-3xl border border-slate-200 bg-white/60 p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="font-semibold text-slate-900">{fmtDate(x.dateISO)}</div>
+                    <div className="mt-1 text-xs text-slate-500">
+                      Weight: {x.weight === "" || x.weight === null || x.weight === undefined ? "—" : x.weight} {units === "metric" ? "kg" : "lb"}
+                      {x.waist !== "" ? ` • Waist: ${x.waist}` : ""}
+                      {x.hips !== "" ? ` • Hips: ${x.hips}` : ""}
+                      {x.chest !== "" ? ` • Chest: ${x.chest}` : ""}
+                    </div>
+                    {x.notes ? <div className="mt-2 text-sm text-slate-600">“{x.notes}”</div> : null}
+                  </div>
+                  <SmallButton kind="danger" onClick={() => onDeleteLog(x.id)}>
+                    Delete
+                  </SmallButton>
+                </div>
+              </div>
+            ))
+          ) : (
+            <EmptyState title="No progress" desc="Log the first check-in." />
+          )}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function SettingsTab({
+  isTrainer,
+  trainer,
+  currentUser,
+  clients,
+  activeClientId,
+  lastTempPassword,
+  onUpdateTrainer,
+  onAddClient,
+  onDeleteClient,
+  onUpdateClient,
+  onResetClientPasswordByEmail,
+  onExport,
+  onImport,
+  onReset,
+}) {
+  const [name, setName] = useState(trainer.name || "");
+  const [units, setUnits] = useState(trainer.units || "imperial");
+
+  const [newClientName, setNewClientName] = useState("");
+  const [newClientEmail, setNewClientEmail] = useState("");
+
+  const [resetEmail, setResetEmail] = useState("");
+
+  useEffect(() => {
+    setName(trainer.name || "");
+    setUnits(trainer.units || "imperial");
+  }, [trainer]);
+
+  const fileRef = useRef(null);
+
+  function saveTrainer() {
+    onUpdateTrainer({ name: name.trim(), units });
+  }
+
+  return (
+    <div className="grid gap-5 lg:grid-cols-3">
+      <Card>
+        <SectionTitle title="Account" desc="Your login" />
+        <div className="mt-4 text-sm text-slate-600">
+          <div className="rounded-3xl border border-slate-200 bg-white/60 p-4">
+            <div className="text-xs text-slate-500">Role</div>
+            <div className="mt-1 font-semibold text-slate-900">{currentUser.role}</div>
+            <div className="mt-3 text-xs text-slate-500">Email</div>
+            <div className="mt-1 font-medium text-slate-900">{currentUser.email}</div>
+          </div>
+        </div>
+      </Card>
+
+      {isTrainer ? (
+        <>
+          <Card>
+            <SectionTitle title="Trainer profile" desc="Your defaults" />
+            <div className="mt-4 grid gap-3">
+              <TextInput label="Your name" value={name} onChange={setName} placeholder="e.g., Mariana" />
+              <label className="block">
+                <div className="text-xs text-slate-500">Units</div>
+                <select
+                  className="mt-1 w-full rounded-2xl border border-slate-200 bg-white/80 px-3 py-2 text-sm"
+                  value={units}
+                  onChange={(e) => setUnits(e.target.value)}
+                >
+                  <option value="imperial">Imperial (lb)</option>
+                  <option value="metric">Metric (kg)</option>
+                </select>
+              </label>
+              <SmallButton onClick={saveTrainer}>Save</SmallButton>
+            </div>
+          </Card>
+
+          <Card>
+            <SectionTitle title="Clients" desc="Add, edit, delete + create logins" />
+            <div className="mt-4 grid gap-3">
+              <div className="rounded-3xl border border-slate-200 bg-white/60 p-4">
+                <div className="text-sm font-semibold text-slate-900">Add client</div>
+                <div className="mt-3 grid gap-2">
+                  <TextInput label="Client name" value={newClientName} onChange={setNewClientName} placeholder="e.g., Josh" />
+                  <TextInput
+                    label="Client email (creates login)"
+                    value={newClientEmail}
+                    onChange={setNewClientEmail}
+                    placeholder="josh@email.com"
+                    type="email"
+                  />
+                  <div className="mt-1">
+                    <SmallButton
+                      onClick={() => {
+                        const nm = newClientName.trim();
+                        if (!nm) return;
+                        onAddClient({ name: nm, email: newClientEmail.trim() });
+                        setNewClientName("");
+                        setNewClientEmail("");
+                      }}
+                    >
+                      Add client
+                    </SmallButton>
+                  </div>
+                  <div className="text-xs text-slate-500">
+                    If you include an email, a client login is created with a temporary password.
+                  </div>
+                </div>
+              </div>
+
+              {lastTempPassword?.email ? (
+                <div className="rounded-3xl border border-emerald-200 bg-emerald-50/60 p-4">
+                  <div className="text-sm font-semibold text-slate-900">Client credentials</div>
+                  <div className="mt-2 text-sm text-slate-700">
+                    Email: <span className="font-medium">{lastTempPassword.email}</span>
+                  </div>
+                  <div className="mt-1 text-sm text-slate-700">
+                    Temp password: <span className="font-medium">{lastTempPassword.password}</span>
+                  </div>
+                  <div className="mt-2 text-xs text-slate-500">
+                    (MVP) Passwords are stored locally in plain text. Production will use real Auth.
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="rounded-3xl border border-slate-200 bg-white/60 p-4">
+                <div className="text-sm font-semibold text-slate-900">Reset client password</div>
+                <div className="mt-2 grid gap-2">
+                  <TextInput label="Client email" value={resetEmail} onChange={setResetEmail} placeholder="client@email.com" type="email" />
+                  <SmallButton kind="secondary" onClick={() => onResetClientPasswordByEmail(resetEmail)}>
+                    Reset to new temp password
+                  </SmallButton>
+                </div>
+              </div>
+
+              <div>
+                <div className="text-sm font-semibold text-slate-900">Your client list</div>
+                <div className="mt-2 grid gap-2">
+                  {(clients || []).map((c) => (
+                    <div
+                      key={c.id}
+                      className={`rounded-3xl border bg-white/60 p-4 ${c.id === activeClientId ? "border-slate-900" : "border-slate-200"}`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-slate-900 truncate">{c.name}</div>
+                          <div className="text-xs text-slate-500 truncate">{c.email || "—"}</div>
+                        </div>
+                        <div className="flex gap-2">
+                          <SmallButton
+                            kind="secondary"
+                            onClick={() => {
+                              const nextName = prompt("Client name", c.name);
+                              if (nextName === null) return;
+                              const nextEmail = prompt("Client email", c.email || "") ?? c.email;
+                              onUpdateClient(c.id, {
+                                name: (nextName || "").trim() || c.name,
+                                email: (nextEmail || "").trim(),
+                              });
+                            }}
+                          >
+                            Edit
+                          </SmallButton>
+                          <SmallButton
+                            kind="danger"
+                            onClick={() => {
+                              if (clients.length <= 1) return;
+                              onDeleteClient(c.id);
+                            }}
+                          >
+                            Delete
+                          </SmallButton>
+                        </div>
+                      </div>
+                      {clients.length <= 1 ? (
+                        <div className="mt-2 text-xs text-slate-500">You need at least 1 client.</div>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </Card>
+
+          <Card>
+            <SectionTitle title="Backup" desc="Export / import" />
+            <div className="mt-4 grid gap-3">
+              <SmallButton onClick={onExport}>Export JSON</SmallButton>
+              <div className="rounded-3xl border border-slate-200 bg-white/60 p-4">
+                <div className="text-sm font-semibold text-slate-900">Import JSON</div>
+                <div className="mt-1 text-sm text-slate-600">Restore a previous export on this device.</div>
+                <div className="mt-3">
+                  <input
+                    ref={fileRef}
+                    type="file"
+                    accept="application/json"
+                    className="text-sm"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      onImport(f);
+                      if (fileRef.current) fileRef.current.value = "";
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+          </Card>
+
+          <Card>
+            <SectionTitle title="Danger zone" desc="Reset everything" />
+            <div className="mt-4 text-sm text-slate-600 space-y-3">
+              <p>Clears all users + clients + data stored on this device.</p>
+              <SmallButton kind="danger" onClick={onReset}>
+                Reset all data
+              </SmallButton>
+            </div>
+          </Card>
+        </>
+      ) : (
+        <Card>
+          <SectionTitle title="Client tips" desc="Using the app" />
+          <div className="mt-4 text-sm text-slate-600 space-y-2">
+            <p>Log your daily macros in the Macros tab.</p>
+            <p>Log your workouts from the Workouts tab using your trainer’s templates.</p>
+            <p>Your trainer can update your targets and templates anytime.</p>
+          </div>
+        </Card>
+      )}
+
+      <Card>
+        <SectionTitle title="Make this real" desc="Supabase/Firebase next" />
+        <div className="mt-4 text-sm text-slate-600 space-y-2">
+          <p>
+            This MVP simulates roles. In production, you’ll use real auth + a database.
+          </p>
+          <ul className="list-disc pl-5 space-y-1">
+            <li>Auth: trainer + client accounts</li>
+            <li>DB tables: clients, macros_logs, workouts, sessions, progress_logs</li>
+            <li>Permissions: trainer can write their clients; clients write their own logs</li>
+            <li>Audit log for changes</li>
+          </ul>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
